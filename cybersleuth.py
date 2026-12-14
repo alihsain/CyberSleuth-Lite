@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
 """
-CyberSleuth-Lite: A beginner-friendly passive OSINT reconnaissance tool.
+CyberSleuth-Lite: A beginner-friendly OSINT reconnaissance tool.
 """
 
 import argparse
 import ipaddress
+import json
+import re
 import socket
 import sys
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+import dns.exception
 import dns.resolver
 import requests
 
-
-def clean_target(raw_target):
-    """Strip protocols (http://, https://) and trailing slashes from input."""
-    target = raw_target.strip().lower()
-    if target.startswith("http://"):
-        target = target[7:]
-    elif target.startswith("https://"):
-        target = target[8:]
-    return target.split("/")[0]
+USER_AGENT = "CyberSleuth-Lite/1.1 (Educational OSINT Tool)"
+RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "TXT"]
+SECURITY_HEADERS = [
+    "Strict-Transport-Security",
+    "Content-Security-Policy",
+    "X-Content-Type-Options",
+    "X-Frame-Options",
+    "Referrer-Policy",
+    "Permissions-Policy",
+]
 
 
 def is_ip_address(target):
@@ -30,102 +37,109 @@ def is_ip_address(target):
         return False
 
 
+def clean_target(raw_target):
+    """Reduce a URL or host to a bare hostname or IP. Return None if invalid."""
+    target = raw_target.strip().lower()
+    if is_ip_address(target):
+        return target
+    if "://" not in target:
+        target = "//" + target
+    try:
+        host = urlsplit(target).hostname
+        if not host:
+            return None
+        if is_ip_address(host):
+            return host
+        host = host.rstrip(".").encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
+        return None
+    return host if re.fullmatch(r"[a-z0-9_.-]+", host) else None
+
+
 def resolve_target(target):
-    """Resolve a domain to an IPv4 address, or return the IP directly."""
+    """Return the first IP address for a host (IPv4 preferred), or None."""
     if is_ip_address(target):
         return target
     try:
-        return socket.gethostbyname(target)
-    except socket.gaierror:
+        results = socket.getaddrinfo(target, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
+        return None
+    results.sort(key=lambda r: r[0] != socket.AF_INET)
+    return results[0][4][0] if results else None
+
+
+def query_dns(resolver, name, record_type):
+    """Return a list of records, [] if none exist, or None if the lookup failed."""
+    try:
+        return [r.to_text() for r in resolver.resolve(name, record_type)]
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        return []
+    except dns.exception.DNSException:
         return None
 
 
 def get_dns_records(domain):
-    """Query A, MX, and TXT DNS records for a given domain."""
-    records = {"A": [], "MX": [], "TXT": []}
+    """Query common DNS records, plus the DMARC policy, for a domain."""
     if is_ip_address(domain):
-        return records
-
+        return {}
     resolver = dns.resolver.Resolver()
-    resolver.timeout = 5.0
     resolver.lifetime = 5.0
-
-    for record_type in ["A", "MX", "TXT"]:
-        try:
-            answers = resolver.resolve(domain, record_type)
-            for rdata in answers:
-                records[record_type].append(rdata.to_text())
-        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.resolver.Timeout, Exception):
-            pass
-
+    records = {t: query_dns(resolver, domain, t) for t in RECORD_TYPES}
+    records["DMARC"] = query_dns(resolver, f"_dmarc.{domain}", "TXT")
     return records
 
 
 def get_geolocation(ip_addr):
     """Fetch public geolocation and ISP details from ip-api.com."""
-    url = f"http://ip-api.com/json/{ip_addr}"
+    if not ipaddress.ip_address(ip_addr).is_global:
+        return None
     try:
-        response = requests.get(url, timeout=5)
-        data = response.json()
-        if data.get("status") == "success":
-            return {
-                "country": data.get("country", "Unknown"),
-                "region": data.get("regionName", "Unknown"),
-                "city": data.get("city", "Unknown"),
-                "isp": data.get("isp", "Unknown"),
-                "org": data.get("org", "Unknown"),
-            }
-    except requests.RequestException:
-        pass
-    return None
+        data = requests.get(f"http://ip-api.com/json/{ip_addr}", timeout=5).json()
+    except (requests.RequestException, ValueError):
+        return None
+    if data.get("status") != "success":
+        return None
+    keys = {"country": "country", "region": "regionName", "city": "city",
+            "isp": "isp", "org": "org"}
+    return {name: data.get(key) or "Unknown" for name, key in keys.items()}
 
 
 def get_http_headers(target):
-    """Perform a passive HTTP GET request to inspect server banners and security headers."""
-    headers_info = {
-        "status_code": None,
-        "server": "Not Disclosed",
-        "powered_by": "Not Disclosed",
-        "hsts": "[MISSING]",
-        "x_content_type": "[MISSING]",
-        "x_frame": "[MISSING]",
-    }
-
-    for scheme in ["https://", "http://"]:
+    """Request the site (HTTPS first, then HTTP) and inspect response headers."""
+    host = f"[{target}]" if ":" in target else target
+    errors = []
+    for scheme in ["https", "http"]:
         try:
-            response = requests.get(
-                f"{scheme}{target}",
-                timeout=5,
-                headers={"User-Agent": "CyberSleuth-Lite/1.0 (Educational OSINT Tool)"},
-                allow_redirects=True,
-            )
-            resp_headers = response.headers
-            headers_info["status_code"] = response.status_code
-            headers_info["server"] = resp_headers.get("Server", "Not Disclosed")
-            headers_info["powered_by"] = resp_headers.get("X-Powered-By", "Not Disclosed")
-
-            if "Strict-Transport-Security" in resp_headers:
-                headers_info["hsts"] = "[PRESENT]"
-            if "X-Content-Type-Options" in resp_headers:
-                headers_info["x_content_type"] = "[PRESENT]"
-            if "X-Frame-Options" in resp_headers:
-                headers_info["x_frame"] = "[PRESENT]"
-            break
-        except requests.RequestException:
-            continue
-
-    return headers_info
+            with requests.get(f"{scheme}://{host}", timeout=5, stream=True,
+                              headers={"User-Agent": USER_AGENT}) as response:
+                headers = response.headers
+                security = {h: h in headers for h in SECURITY_HEADERS}
+                # Browsers ignore HSTS sent over plain HTTP.
+                if not response.url.startswith("https://"):
+                    security["Strict-Transport-Security"] = False
+                return {
+                    "status_code": response.status_code,
+                    "final_url": response.url,
+                    "server": headers.get("Server", "Not Disclosed"),
+                    "powered_by": headers.get("X-Powered-By", "Not Disclosed"),
+                    "security": security,
+                    "errors": errors,
+                }
+        except requests.RequestException as exc:
+            errors.append(f"{scheme.upper()} failed: {type(exc).__name__}")
+    return {"status_code": None, "errors": errors}
 
 
-def format_report(target, ip_addr, geo, dns_records, http_info, output_file):
-    """Build the formatted text report string."""
+def format_report(data):
+    """Build the text report."""
     lines = [
         "=" * 54,
-        f"CYBERSLEUTH-LITE RECON REPORT: {target}",
+        f"CYBERSLEUTH-LITE RECON REPORT: {data['target']}",
+        f"Generated: {data['timestamp']}",
         "=" * 54,
-        f"[+] Target IP         : {ip_addr}",
+        f"[+] Target IP         : {data['ip']}",
     ]
-
+    geo = data["geolocation"]
     if geo:
         lines.append(f"[+] Location          : {geo['country']}, {geo['region']} ({geo['city']})")
         lines.append(f"[+] ISP / Org         : {geo['isp']} ({geo['org']})")
@@ -133,60 +147,73 @@ def format_report(target, ip_addr, geo, dns_records, http_info, output_file):
         lines.append("[+] Location          : Unavailable")
 
     lines.append("\n[+] DNS Records:")
-    if is_ip_address(target):
+    if not data["dns"]:
         lines.append("    - Skipped (Target provided as an IP address)")
-    else:
-        for rtype in ["A", "MX", "TXT"]:
-            values = dns_records.get(rtype, [])
-            if values:
-                for val in values:
-                    lines.append(f"    - {rtype:<15} : {val}")
-            else:
-                lines.append(f"    - {rtype:<15} : None found")
+    for rtype, values in data["dns"].items():
+        if values is None:
+            values = ["Lookup failed"]
+        for value in values or ["None found"]:
+            lines.append(f"    - {rtype:<15} : {value}")
 
     lines.append("\n[+] HTTP Banners & Security Headers:")
-    if http_info["status_code"]:
-        lines.append(f"    - HTTP Status     : {http_info['status_code']}")
-        lines.append(f"    - Server          : {http_info['server']}")
-        lines.append(f"    - X-Powered-By    : {http_info['powered_by']}")
-        lines.append(f"    - Security Check  : {http_info['hsts']} Strict-Transport-Security (HSTS)")
-        lines.append(f"    - Security Check  : {http_info['x_content_type']} X-Content-Type-Options")
-        lines.append(f"    - Security Check  : {http_info['x_frame']} X-Frame-Options")
+    http = data["http"]
+    for error in http["errors"]:
+        lines.append(f"    - Warning         : {error}")
+    if http["status_code"]:
+        lines.append(f"    - Final URL       : {http['final_url']}")
+        lines.append(f"    - HTTP Status     : {http['status_code']}")
+        lines.append(f"    - Server          : {http['server']}")
+        lines.append(f"    - X-Powered-By    : {http['powered_by']}")
+        for name, present in http["security"].items():
+            mark = "[PRESENT]" if present else "[MISSING]"
+            lines.append(f"    - Security Check  : {mark} {name}")
     else:
         lines.append("    - Could not connect to web server (HTTP/HTTPS)")
-
-    lines.append(f"\n[+] Export Status     : Saved to {output_file}")
     lines.append("=" * 54)
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="CyberSleuth-Lite: Automated passive OSINT reconnaissance tool."
+        description="CyberSleuth-Lite: Automated OSINT reconnaissance tool."
     )
-    parser.add_argument("target", help="Target domain name (e.g., example.com) or IPv4 address")
+    parser.add_argument("target", help="Domain name, URL, or IP address")
+    parser.add_argument("--json", action="store_true", help="Output JSON instead of text")
+    parser.add_argument("-o", "--output", help="Report file path")
     args = parser.parse_args()
 
     target = clean_target(args.target)
-    print(f"[*] Running passive reconnaissance on: {target}...\n")
+    if not target:
+        parser.error(f"invalid target: {args.target!r}")
+    print(f"[*] Running reconnaissance on: {target}...\n", file=sys.stderr)
 
     ip_addr = resolve_target(target)
     if not ip_addr:
-        print(f"[!] Error: Could not resolve '{target}'. Check the domain name or your internet connection.")
-        sys.exit(1)
+        sys.exit(f"[!] Error: Could not resolve '{target}'. "
+                 "Check the domain name or your internet connection.")
 
-    geo = get_geolocation(ip_addr)
-    dns_records = get_dns_records(target)
-    http_info = get_http_headers(target)
-
-    safe_filename = target.replace(":", "_")
-    output_file = f"{safe_filename}_recon_report.txt"
-
-    report = format_report(target, ip_addr, geo, dns_records, http_info, output_file)
+    now = datetime.now(timezone.utc)
+    data = {
+        "target": target,
+        "timestamp": now.isoformat(timespec="seconds"),
+        "ip": ip_addr,
+        "geolocation": get_geolocation(ip_addr),
+        "dns": get_dns_records(target),
+        "http": get_http_headers(target),
+    }
+    report = json.dumps(data, indent=2) if args.json else format_report(data)
     print(report)
 
-    with open(output_file, "w", encoding="utf-8") as file:
-        file.write(report + "\n")
+    extension = "json" if args.json else "txt"
+    output = args.output or (
+        f"{target.replace(':', '_')}_{now:%Y%m%dT%H%M%SZ}_recon_report.{extension}"
+    )
+    try:
+        with open(output, "w", encoding="utf-8") as file:
+            file.write(report + "\n")
+    except OSError as exc:
+        sys.exit(f"[!] Could not save report: {exc}")
+    print(f"\n[+] Saved to {output}", file=sys.stderr)
 
 
 if __name__ == "__main__":

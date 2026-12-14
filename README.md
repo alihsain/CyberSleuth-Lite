@@ -1,24 +1,32 @@
 # CyberSleuth-Lite
 
-**CyberSleuth-Lite** is a lightweight, beginner-friendly Python command-line utility built to automate passive Open Source Intelligence (OSINT) reconnaissance on domain names and IP addresses.
+A lightweight, beginner-friendly Python command-line tool for OSINT reconnaissance on domain names and IP addresses.
 
 ## Features
-- **Host Resolution & IP Geolocation:** Resolves domains to IPv4 addresses and retrieves public ISP, organization, country, and city details using `ip-api.com`.
-- **DNS Enumeration:** Queries `A`, `MX` (mail exchange), and `TXT` (e.g., SPF policy) records using `dnspython`.
-- **HTTP Header & Banner Inspection:** Performs a passive HTTP/HTTPS request to inspect server banners (`Server`, `X-Powered-By`) and check for common security headers (`HSTS`, `X-Content-Type-Options`, `X-Frame-Options`).
-- **Automated Reporting:** Outputs results cleanly to the terminal and exports a timestamp-ready text report (`<target>_recon_report.txt`).
+- **Geolocation:** country, city, ISP and organization via `ip-api.com`.
+- **DNS:** `A`, `AAAA`, `CNAME`, `MX`, `NS`, `TXT` and DMARC records.
+- **HTTP headers:** server banners and common security headers, with a warning if HTTPS fails.
+- **Reports:** timestamped text or JSON files.
 
 ## Installation
+```bash
+git clone https://github.com/alihsain/CyberSleuth-Lite.git
+cd CyberSleuth-Lite
+pip install -r requirements.txt
+```
 
-1. **Clone the repository:**
-   ```bash
-   git clone [https://github.com/alihsain/CyberSleuth-Lite.git](https://github.com/yourusername/CyberSleuth-Lite.git)
-   cd CyberSleuth-Lite
+## Usage
+```bash
+python cybersleuth.py example.com
+python cybersleuth.py https://example.com/page --json
+python cybersleuth.py 8.8.8.8 --output report.txt
+```
+Ports and paths in the input are ignored; the HTTP check uses the default ports.
 
-## ⚠️ Responsible Use & Disclaimer
+## Limitations
+- The free `ip-api.com` endpoint uses unencrypted HTTP, is rate limited and is for non-commercial use only.
+- The HTTP check connects directly to the target (following redirects), so it can appear in server logs. It is not strictly passive.
+- A header being present does not mean it is configured well.
 
-**CyberSleuth-Lite** is developed strictly for **educational purposes, security research, and authorized passive reconnaissance**. 
-
-- **Passive Data Only:** This tool only queries publicly available DNS records, public IP geolocation APIs, and standard HTTP response headers. It does not perform active port scanning, brute-forcing, or exploitation.
-- **Authorization Required:** Only run this tool against domains you own or have explicit permission to assess.
-- **No Liability:** The author assumes no responsibility or liability for any misuse, unauthorized scanning, or damage caused by this software. Users are solely responsible for complying with all applicable local and international laws.
+## Responsible Use & Disclaimer
+This tool is for **education, security research and authorized reconnaissance**. It does not port scan, brute-force or exploit. Only run it against domains you own or have permission to assess. The author accepts no liability for misuse; you are responsible for complying with applicable laws.
